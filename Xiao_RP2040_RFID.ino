@@ -11,6 +11,19 @@
 // briefly cycle the RF field, ensuring clean anti-collision every time.
 //
 // Each discovered tag is printed once, then suppressed for a cooldown period.
+//
+// --- Serial Protocol ---
+//
+// Outgoing (Xiao -> Host), newline-terminated:
+//   TAG_FOUND,<millis>,<UID>
+//   NO_TAG,<millis>
+//   OK,<param>,<value>
+//   ERR,<message>
+//
+// Incoming (Host -> Xiao), newline-terminated:
+//   SET,COOLDOWN_MS,<value>
+//   SET,SCAN_TIMEOUT_MS,<value>
+//   SET,EMPTY_SCANS_REQUIRED,<value>
 
 #define NFC_INTERFACE_I2C
 #include <Wire.h>
@@ -21,14 +34,16 @@
 PN532_I2C pn532i2c(Wire);
 PN532 nfc(pn532i2c);
 
-// --- Configuration ---
+// --- Configuration (defaults, adjustable at runtime via serial) ---
 #define MAX_RECENT_TAGS  8          // Max tags tracked in cooldown list
-#define COOLDOWN_MS      2000       // Don't re-announce a tag within this window
-#define SCAN_TIMEOUT_MS  150        // How long to wait for tags per scan
 #define MAX_RETRIES      2          // PN532 passive activation retries per target
 #define UID_MAX_LEN      10         // ISO14443A UIDs can be 4, 7, or 10 bytes
 #define MAX_SCAN_TARGETS 2          // PN532 hardware max for InListPassiveTarget
-#define EMPTY_SCANS_REQUIRED 4     // Consecutive empty scans before declaring field clear
+#define SERIAL_BUF_SIZE  64         // Max incoming serial command length
+
+unsigned long cooldownMs       = 2000;  // Don't re-announce a tag within this window
+unsigned int  scanTimeoutMs    = 150;   // How long to wait for tags per scan
+uint8_t       emptyScansReq    = 4;     // Consecutive empty scans before declaring field clear
 
 // --- Structures ---
 struct RecentTag {
@@ -46,34 +61,16 @@ struct ScannedTag {
 RecentTag recentTags[MAX_RECENT_TAGS];
 
 // --- Field presence tracking ---
-bool tagsPresent = false;            // Whether we believe tags are in the field
-uint8_t consecutiveEmptyScans = 0;   // How many scans in a row found nothing
+bool tagsPresent = false;
+uint8_t consecutiveEmptyScans = 0;
+
+// --- Serial input buffer ---
+char serialBuf[SERIAL_BUF_SIZE];
+uint8_t serialBufPos = 0;
 
 // --- Helper functions ---
 
-// Prints elapsed time since boot as HH:MM:SS.mmm
-void printTimestamp() {
-  unsigned long ms = millis();
-  unsigned long totalSeconds = ms / 1000;
-  unsigned long h = totalSeconds / 3600;
-  unsigned long m = (totalSeconds % 3600) / 60;
-  unsigned long s = totalSeconds % 60;
-  unsigned long remainder = ms % 1000;
-
-  if (h < 10) Serial.print("0");
-  Serial.print(h);
-  Serial.print(":");
-  if (m < 10) Serial.print("0");
-  Serial.print(m);
-  Serial.print(":");
-  if (s < 10) Serial.print("0");
-  Serial.print(s);
-  Serial.print(".");
-  if (remainder < 100) Serial.print("0");
-  if (remainder < 10) Serial.print("0");
-  Serial.print(remainder);
-}
-
+// Writes UID as colon-separated hex string to Serial
 void printUID(const uint8_t *uid, uint8_t uidLength) {
   for (uint8_t i = 0; i < uidLength; i++) {
     if (uid[i] < 0x10) Serial.print("0");
@@ -82,7 +79,6 @@ void printUID(const uint8_t *uid, uint8_t uidLength) {
   }
 }
 
-// Returns the index of this UID in recentTags, or -1 if not found.
 int findRecentTag(const uint8_t *uid, uint8_t uidLength) {
   for (int i = 0; i < MAX_RECENT_TAGS; i++) {
     if (!recentTags[i].occupied) continue;
@@ -92,21 +88,18 @@ int findRecentTag(const uint8_t *uid, uint8_t uidLength) {
   return -1;
 }
 
-// Record a tag as recently seen. Returns true if this is a new announcement
-// (not seen, or cooldown expired), false if suppressed.
 bool recordTag(const uint8_t *uid, uint8_t uidLength) {
   unsigned long now = millis();
 
   int idx = findRecentTag(uid, uidLength);
   if (idx >= 0) {
-    if (now - recentTags[idx].lastSeenMs < COOLDOWN_MS) {
-      return false;  // Still in cooldown
+    if (now - recentTags[idx].lastSeenMs < cooldownMs) {
+      return false;
     }
     recentTags[idx].lastSeenMs = now;
-    return true;  // Cooldown expired, re-announce
+    return true;
   }
 
-  // Tag not in list — find a free slot or evict the oldest
   int freeSlot = -1;
   int oldestSlot = 0;
   unsigned long oldestTime = ULONG_MAX;
@@ -131,34 +124,95 @@ bool recordTag(const uint8_t *uid, uint8_t uidLength) {
   return true;
 }
 
+// --- Serial command processing ---
+
+void processSerialCommand(const char *line) {
+  // Expected format: SET,<PARAM>,<VALUE>
+  // We parse manually to avoid String objects (heap fragmentation on embedded)
+
+  // Check prefix
+  if (strncmp(line, "SET,", 4) != 0) {
+    Serial.println("ERR,unknown command");
+    return;
+  }
+
+  const char *paramStart = line + 4;
+  const char *comma = strchr(paramStart, ',');
+  if (!comma) {
+    Serial.println("ERR,missing value");
+    return;
+  }
+
+  // Extract param name length and value
+  size_t paramLen = comma - paramStart;
+  const char *valueStr = comma + 1;
+  unsigned long value = strtoul(valueStr, NULL, 10);
+
+  if (paramLen == 11 && strncmp(paramStart, "COOLDOWN_MS", 11) == 0) {
+    cooldownMs = value;
+    Serial.print("OK,COOLDOWN_MS,");
+    Serial.println(cooldownMs);
+  }
+  else if (paramLen == 15 && strncmp(paramStart, "SCAN_TIMEOUT_MS", 15) == 0) {
+    if (value < 50) value = 50;      // Floor: too low and scans never succeed
+    if (value > 5000) value = 5000;  // Ceiling: avoid blocking the loop
+    scanTimeoutMs = (unsigned int)value;
+    Serial.print("OK,SCAN_TIMEOUT_MS,");
+    Serial.println(scanTimeoutMs);
+  }
+  else if (paramLen == 20 && strncmp(paramStart, "EMPTY_SCANS_REQUIRED", 20) == 0) {
+    if (value < 1) value = 1;
+    if (value > 255) value = 255;
+    emptyScansReq = (uint8_t)value;
+    Serial.print("OK,EMPTY_SCANS_REQUIRED,");
+    Serial.println(emptyScansReq);
+  }
+  else {
+    Serial.println("ERR,unknown param");
+  }
+}
+
+// Read incoming serial data, process complete lines.
+// Non-blocking: returns immediately if no full line is available.
+void readSerialCommands() {
+  while (Serial.available()) {
+    char c = Serial.read();
+
+    if (c == '\n' || c == '\r') {
+      if (serialBufPos > 0) {
+        serialBuf[serialBufPos] = '\0';
+        processSerialCommand(serialBuf);
+        serialBufPos = 0;
+      }
+      continue;
+    }
+
+    if (serialBufPos < SERIAL_BUF_SIZE - 1) {
+      serialBuf[serialBufPos++] = c;
+    } else {
+      // Buffer overflow — discard and reset
+      serialBufPos = 0;
+      Serial.println("ERR,command too long");
+    }
+  }
+}
+
 // --- Multi-tag scan ---
-// Sends InListPassiveTarget with MaxTg=2 directly via the I2C interface,
-// since the library's readPassiveTargetID hardcodes MaxTg=1.
-//
-// Response format for ISO14443A (per PN532 User Manual §7.3.5):
-//   byte 0:       Number of targets found (0, 1, or 2)
-//   For each target:
-//     byte:       Target number (1 or 2)
-//     2 bytes:    SENS_RES (ATQA)
-//     1 byte:     SEL_RES (SAK)
-//     1 byte:     NFCID length
-//     N bytes:    NFCID (UID)
-//
-// Returns the number of tags found (0-2). Results stored in outTags[].
+
 uint8_t scanPassiveTargets(ScannedTag outTags[], uint8_t maxTags) {
   uint8_t cmd[3];
   cmd[0] = PN532_COMMAND_INLISTPASSIVETARGET;
-  cmd[1] = MAX_SCAN_TARGETS;      // MaxTg = 2
-  cmd[2] = PN532_MIFARE_ISO14443A; // 106 kbps Type A
+  cmd[1] = MAX_SCAN_TARGETS;
+  cmd[2] = PN532_MIFARE_ISO14443A;
 
   if (pn532i2c.writeCommand(cmd, 3)) {
-    return 0;  // Command failed
+    return 0;
   }
 
   uint8_t buf[64];
-  int16_t len = pn532i2c.readResponse(buf, sizeof(buf), SCAN_TIMEOUT_MS);
+  int16_t len = pn532i2c.readResponse(buf, sizeof(buf), scanTimeoutMs);
   if (len < 0) {
-    return 0;  // Timeout or error
+    return 0;
   }
 
   uint8_t numTargets = buf[0];
@@ -166,28 +220,20 @@ uint8_t scanPassiveTargets(ScannedTag outTags[], uint8_t maxTags) {
     return 0;
   }
 
-  // Limit to what caller can accept
   if (numTargets > maxTags) {
     numTargets = maxTags;
   }
 
-  // Parse each target from the response
-  uint8_t offset = 1;  // Skip the target count byte
+  uint8_t offset = 1;
   uint8_t parsed = 0;
 
   for (uint8_t t = 0; t < numTargets; t++) {
-    // Need at least: TgNb(1) + SENS_RES(2) + SEL_RES(1) + NfcIdLen(1) = 5 bytes
     if (offset + 5 > (uint8_t)len) break;
 
-    uint8_t tgNb = buf[offset];       // Target number (not used, just skip)
-    (void)tgNb;
-    // uint16_t sensRes = (buf[offset+1] << 8) | buf[offset+2];  // ATQA (not needed)
-    // uint8_t selRes = buf[offset+3];                            // SAK (not needed)
+    // TgNb(1) + SENS_RES(2) + SEL_RES(1) + NfcIdLen(1)
     uint8_t nfcIdLen = buf[offset + 4];
-
     offset += 5;
 
-    // Validate UID length
     if (nfcIdLen == 0 || nfcIdLen > UID_MAX_LEN) break;
     if (offset + nfcIdLen > (uint8_t)len) break;
 
@@ -211,46 +257,35 @@ void setup() {
 
   uint32_t versiondata = nfc.getFirmwareVersion();
   if (!versiondata) {
-    Serial.println("PN532 not found. Check wiring!");
+    Serial.println("ERR,PN532 not found");
     while (1) delay(1000);
   }
 
-  Serial.print("PN532 firmware: ");
-  Serial.print((versiondata >> 16) & 0xFF, DEC);
-  Serial.print(".");
-  Serial.println((versiondata >> 8) & 0xFF, DEC);
-
   nfc.SAMConfig();
-
-  // Limit retries so scans return quickly when no/few tags are present.
   nfc.setPassiveActivationRetries(MAX_RETRIES);
 
   for (int i = 0; i < MAX_RECENT_TAGS; i++) {
     recentTags[i].occupied = false;
   }
-
-  Serial.println("Scanning for NFC tags...");
 }
 
 // --- Main loop ---
 
 void loop() {
-  // Release all targets before scanning. This is the workaround for the
-  // PN532 firmware bug where MaxTg=2 causes alternating read failures.
-  // InRelease resets the internal target list and briefly cycles the RF
-  // field, ensuring all tags are in a clean state for anti-collision.
+  // Process any incoming serial commands (non-blocking)
+  readSerialCommands();
+
+  // Release all targets before scanning (workaround for MaxTg=2 bug)
   nfc.inRelease(0);
 
   ScannedTag found[MAX_SCAN_TARGETS];
   uint8_t count = scanPassiveTargets(found, MAX_SCAN_TARGETS);
 
   if (count > 0) {
-    // Reset empty-scan counter whenever we see anything
     consecutiveEmptyScans = 0;
 
     if (!tagsPresent) {
       tagsPresent = true;
-      // No message here — the individual tag detections below cover it
     }
 
     for (uint8_t i = 0; i < count; i++) {
@@ -258,23 +293,20 @@ void loop() {
         found[i].uidLength = UID_MAX_LEN;
       }
 
-      bool shouldAnnounce = recordTag(found[i].uid, found[i].uidLength);
-      if (shouldAnnounce) {
-        Serial.print("[");
-        printTimestamp();
-        Serial.print("] Tag detected: ");
+      if (recordTag(found[i].uid, found[i].uidLength)) {
+        Serial.print("TAG_FOUND,");
+        Serial.print(millis());
+        Serial.print(",");
         printUID(found[i].uid, found[i].uidLength);
         Serial.println();
       }
     }
   } else {
-    // No tags found this scan
     if (tagsPresent) {
       consecutiveEmptyScans++;
-      if (consecutiveEmptyScans >= EMPTY_SCANS_REQUIRED) {
-        Serial.print("[");
-        printTimestamp();
-        Serial.println("] All tags removed.");
+      if (consecutiveEmptyScans >= emptyScansReq) {
+        Serial.print("NO_TAG,");
+        Serial.println(millis());
         tagsPresent = false;
         consecutiveEmptyScans = 0;
       }
