@@ -28,6 +28,7 @@ PN532 nfc(pn532i2c);
 #define MAX_RETRIES      2          // PN532 passive activation retries per target
 #define UID_MAX_LEN      10         // ISO14443A UIDs can be 4, 7, or 10 bytes
 #define MAX_SCAN_TARGETS 2          // PN532 hardware max for InListPassiveTarget
+#define EMPTY_SCANS_REQUIRED 4     // Consecutive empty scans before declaring field clear
 
 // --- Structures ---
 struct RecentTag {
@@ -43,6 +44,10 @@ struct ScannedTag {
 };
 
 RecentTag recentTags[MAX_RECENT_TAGS];
+
+// --- Field presence tracking ---
+bool tagsPresent = false;            // Whether we believe tags are in the field
+uint8_t consecutiveEmptyScans = 0;   // How many scans in a row found nothing
 
 // --- Helper functions ---
 
@@ -239,18 +244,40 @@ void loop() {
   ScannedTag found[MAX_SCAN_TARGETS];
   uint8_t count = scanPassiveTargets(found, MAX_SCAN_TARGETS);
 
-  for (uint8_t i = 0; i < count; i++) {
-    if (found[i].uidLength > UID_MAX_LEN) {
-      found[i].uidLength = UID_MAX_LEN;
+  if (count > 0) {
+    // Reset empty-scan counter whenever we see anything
+    consecutiveEmptyScans = 0;
+
+    if (!tagsPresent) {
+      tagsPresent = true;
+      // No message here — the individual tag detections below cover it
     }
 
-    bool shouldAnnounce = recordTag(found[i].uid, found[i].uidLength);
-    if (shouldAnnounce) {
-      Serial.print("[");
-      printTimestamp();
-      Serial.print("] Tag detected: ");
-      printUID(found[i].uid, found[i].uidLength);
-      Serial.println();
+    for (uint8_t i = 0; i < count; i++) {
+      if (found[i].uidLength > UID_MAX_LEN) {
+        found[i].uidLength = UID_MAX_LEN;
+      }
+
+      bool shouldAnnounce = recordTag(found[i].uid, found[i].uidLength);
+      if (shouldAnnounce) {
+        Serial.print("[");
+        printTimestamp();
+        Serial.print("] Tag detected: ");
+        printUID(found[i].uid, found[i].uidLength);
+        Serial.println();
+      }
+    }
+  } else {
+    // No tags found this scan
+    if (tagsPresent) {
+      consecutiveEmptyScans++;
+      if (consecutiveEmptyScans >= EMPTY_SCANS_REQUIRED) {
+        Serial.print("[");
+        printTimestamp();
+        Serial.println("] All tags removed.");
+        tagsPresent = false;
+        consecutiveEmptyScans = 0;
+      }
     }
   }
 }
