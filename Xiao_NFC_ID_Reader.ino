@@ -1,5 +1,23 @@
 // NFC Multi-Tag Scanner
-// Hardware: Seeed Xiao RP2040 + Elechouse PN532 Module V3 (I2C)
+// Hardware: Seeed Xiao RP2040 OR Xiao RP2350 + Elechouse PN532 Module V3 (I2C)
+//
+// Wiring (identical for both boards):
+//   GND -> GND
+//   VCC -> 3V3
+//   SDA -> D4
+//   SCL -> D5
+//
+// IMPORTANT — RP2040 vs RP2350 I2C bus difference:
+//   On the Xiao RP2040, the D4/D5 pads are wired to i2c0, which the
+//   arduino-pico core exposes as the default `Wire`.
+//   On the Xiao RP2350, Seeed routed the peripherals differently: the
+//   D4/D5 castellations are wired to i2c1 (GPIO 6/7), which the core
+//   exposes as `Wire1`. (i2c0/`Wire` is broken out to landing pads on
+//   the BACK of the board on GPIO 16/17.) This means the RP2350 is NOT
+//   source-compatible with the RP2040 for I2C using the same pads.
+//
+//   To keep one sketch working on both boards, we select the correct bus
+//   at compile time below via NFC_WIRE.
 //
 // Detects up to 2 ISO14443A tags per scan using InListPassiveTarget with
 // MaxTg=2. The PN532 internally handles anti-collision: it finds the first
@@ -25,13 +43,33 @@
 //   SET,SCAN_TIMEOUT_MS,<value>
 //   SET,EMPTY_SCANS_REQUIRED,<value>
 
+// --- Board-specific I2C bus selection ---------------------------------------
+//
+// The arduino-pico core defines ARDUINO_ARCH_RP2040 for BOTH the RP2040 and
+// the RP2350, so that macro alone can't distinguish them. It does, however,
+// define a per-board macro we can key off of. The Xiao RP2350 board sets
+// ARDUINO_SEEED_XIAO_RP2350.
+//
+// If your board defines a different macro (some core versions differ), you
+// can force the bus manually by defining NFC_FORCE_WIRE1 before this block,
+// or just edit the #define below.
+#if defined(ARDUINO_SEEED_XIAO_RP2350) || defined(NFC_FORCE_WIRE1)
+  #define NFC_WIRE Wire1
+  #define NFC_WIRE_NAME "Wire1 (i2c1, D4/D5 on RP2350)"
+#else
+  #define NFC_WIRE Wire
+  #define NFC_WIRE_NAME "Wire (i2c0, D4/D5 on RP2040)"
+#endif
+// ---------------------------------------------------------------------------
+
 #define NFC_INTERFACE_I2C
 #include <Wire.h>
 #include <PN532_I2C.h>
 #include <PN532_I2C.cpp>  // Workaround for linker errors (see Seeed examples)
 #include <PN532.h>
 
-PN532_I2C pn532i2c(Wire);
+// Construct the PN532 I2C transport on the board-appropriate bus.
+PN532_I2C pn532i2c(NFC_WIRE);
 PN532 nfc(pn532i2c);
 
 // --- Configuration (defaults, adjustable at runtime via serial) ---
@@ -252,6 +290,18 @@ uint8_t scanPassiveTargets(ScannedTag outTags[], uint8_t maxTags) {
 void setup() {
   Serial.begin(115200);
   while (!Serial) delay(10);
+
+  // Give the PN532 enough time to boot
+  delay(100);
+
+  // Explicitly initialize the correct I2C bus for this board.
+  // NFC_WIRE resolves to Wire on RP2040, Wire1 on RP2350 (see top of file).
+  NFC_WIRE.begin();
+  NFC_WIRE.setClock(100000);
+
+  // Report which bus we're using — handy when moving between boards.
+  Serial.print("OK,I2C_BUS,");
+  Serial.println(NFC_WIRE_NAME);
 
   nfc.begin();
 
