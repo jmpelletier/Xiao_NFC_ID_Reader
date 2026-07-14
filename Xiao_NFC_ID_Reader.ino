@@ -65,7 +65,6 @@
 #define NFC_INTERFACE_I2C
 #include <Wire.h>
 #include <PN532_I2C.h>
-#include <PN532_I2C.cpp>  // Workaround for linker errors (see Seeed examples)
 #include <PN532.h>
 
 // Construct the PN532 I2C transport on the board-appropriate bus.
